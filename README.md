@@ -55,7 +55,7 @@ images_documents       4,733,280       1.18M   24.4%      16
 tool_use_input           680,925      170.2k    3.5%   1,218
 user_text               263,832       66.0k    1.4%     212
 assistant_text           218,017       54.5k    1.1%     612
-thinking                       0           0    0.0%     663
+thinking                       0           0    0.0%     663  (text not stored in transcript)
 
 -- by tool (tool_result content only), sorted by cost --
 tool                          calls       chars   est tok % tool out     mean      p95
@@ -168,6 +168,12 @@ hold the whole file (or all files, for `--all`) in memory at once.
   balloons past any sane context-window size (see the 27.8B lifetime total
   above). Use the per-message timeline curve, not the summed total, to reason
   about actual context size at a point in time.
+- **Reasoning ("thinking") tokens are invisible to any transcript-based
+  analysis.** Claude Code persists only the `signature` field for a thinking
+  block and strips the actual reasoning text before writing the transcript to
+  disk — so ctxlens correctly reports 0 chars for those blocks even though the
+  count is nonzero, and real context use was higher than any tool reading
+  these files can attribute.
 - **Image/document blocks are sized by their base64 payload**, not by real
   image tokens (which the API computes from pixel dimensions) — this is a
   proxy for "bytes transferred," not "tokens billed."

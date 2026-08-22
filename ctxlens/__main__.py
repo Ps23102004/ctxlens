@@ -61,8 +61,9 @@ def print_report(report, use_color, title):
     print(color(bold, "-- by category (estimated) --", c))
     print(f"{'category':<20}{'chars':>12}{'est tokens':>12}{'%':>8}{'count':>8}")
     for cat in report["categories"]:
+        note = "  (text not stored in transcript)" if cat["chars"] == 0 and cat["count"] > 0 else ""
         print(f"{cat['category']:<20}{cat['chars']:>12,}{fmt_bytes_as_tokens(cat['est_tokens']):>12}"
-              f"{cat['pct']:>7.1f}%{cat['count']:>8,}")
+              f"{cat['pct']:>7.1f}%{cat['count']:>8,}{note}")
 
     print()
     print(color(bold, "-- by tool (tool_result content only), sorted by cost --", c))
