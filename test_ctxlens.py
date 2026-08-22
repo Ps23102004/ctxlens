@@ -20,6 +20,10 @@ LINES = [
     {"type": "user", "message": {"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": "tu_1", "content": "abcdefghij"},  # 10 chars
     ]}},
+    # compaction boundary - has no "message" key, must not be counted as a message,
+    # and must be recorded with the message count seen so far (3)
+    {"type": "system", "subtype": "compact_boundary", "compactMetadata": {
+        "preTokens": 1000, "postTokens": 100, "cumulativeDroppedTokens": 900}},
     # 4. another tool_use, then a tool_result whose content is a LIST of blocks (not a string)
     {"type": "assistant", "message": {"role": "assistant", "content": [
         {"type": "tool_use", "id": "tu_2", "name": "Read", "input": {"file_path": "/x.txt"}},
@@ -64,15 +68,29 @@ def test_attribution_math():
         # tool_result: "abcdefghij" (10, str content) + 25 (text sub-block) + 4 (image data) = 39
         assert cat["tool_result"]["chars"] == 39, cat["tool_result"]["chars"]
         assert cat["tool_result"]["count"] == 2
+        # the 4-char image block is base64 and must be excluded from the token estimate
+        assert cat["tool_result"]["base64_chars"] == 4
+        assert cat["tool_result"]["est_tokens"] == (39 - 4) / 4
 
         tools = {t["name"]: t for t in report["tools"]}
         assert tools["Bash"]["chars"] == 10
         assert tools["Bash"]["count"] == 1
+        assert tools["Bash"]["base64_chars"] == 0
+        assert tools["Bash"]["est_tokens"] == 10 / 4
         assert tools["Read"]["chars"] == 29  # 25 text + 4 image, attributed to Read since tu_2 -> Read
         assert tools["Read"]["count"] == 1
+        assert tools["Read"]["base64_chars"] == 4
+        assert tools["Read"]["est_tokens"] == (29 - 4) / 4  # image chars excluded from the estimate
 
-        # est tokens is exactly chars/4
-        assert report["total_est_tokens"] == report["total_chars"] / 4
+        # est tokens overall excludes the 4 base64 chars too - never conflate the two
+        assert report["total_base64_chars"] == 4
+        assert report["total_est_tokens"] == (report["total_chars"] - 4) / 4
+
+        # compaction boundary detected: recorded with the message count seen so far (3),
+        # and does NOT itself count as a message
+        assert report["compactions"] == [
+            {"msg_index": 3, "pre_tokens": 1000, "post_tokens": 100, "dropped_tokens": 900}
+        ], report["compactions"]
 
         # ground-truth usage totals summed separately from the estimate
         assert report["usage_totals"]["input_tokens"] == 105

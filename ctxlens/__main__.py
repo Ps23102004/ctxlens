@@ -12,6 +12,7 @@ from . import Stats, build_report, process_file
 PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
 
 BLOCKS = " ▁▂▃▄▅▆▇█"
+COMPACTION_MARK = "✕"  # ✕
 
 
 def color(code, s, enabled):
@@ -29,15 +30,24 @@ def find_all_transcripts():
     return sorted(glob.glob(os.path.join(PROJECTS_DIR, "**", "*.jsonl"), recursive=True))
 
 
-def sparkline(values, width=60):
+def sparkline(values, width=60, marks=None):
+    """marks: raw indices (same domain as `values`' positions) to flag with
+    COMPACTION_MARK instead of a normal block char - e.g. compaction events."""
     if not values:
         return ""
     n = len(values)
     step = max(1, n // width)
+    marked_buckets = {m // step for m in (marks or [])}
     reduced = [values[i] for i in range(0, n, step)][:width]
     lo, hi = min(reduced), max(reduced)
     rng = (hi - lo) or 1
-    return "".join(BLOCKS[int((v - lo) / rng * (len(BLOCKS) - 1))] for v in reduced)
+    out = []
+    for bucket_i, v in enumerate(reduced):
+        if bucket_i in marked_buckets:
+            out.append(COMPACTION_MARK)
+        else:
+            out.append(BLOCKS[int((v - lo) / rng * (len(BLOCKS) - 1))])
+    return "".join(out)
 
 
 def fmt_bytes_as_tokens(n):
@@ -49,51 +59,75 @@ def fmt_bytes_as_tokens(n):
     return str(n)
 
 
-def print_report(report, use_color, title):
+def print_report(report, use_color, title, is_all):
     c = use_color
-    bold, dim, reset = "1", "2", "0"
+    bold = "1"
     print(color(bold, f"=== ctxlens: {title} ===", c))
     print(f"messages: {report['n_messages']}   files: {report['n_files']}")
-    print(f"estimated total context bytes attributed: {report['total_chars']:,} chars "
-          f"(~{fmt_bytes_as_tokens(report['total_est_tokens'])} tokens, len/4 estimate)")
+    if not is_all:
+        print("(single-session view - illustrative of ONE session, not a general claim; use --all for that)")
+
+    n_compactions = len(report["compactions"])
+    compaction_note = f" across {n_compactions} compaction(s)" if n_compactions else " (no compactions detected)"
+    print(f"transcript volume: {report['total_chars']:,} chars attributed{compaction_note} "
+          f"-- NOT a live context-window size, see below and README Limitations")
+    print(f"  of which {report['total_base64_chars']:,} chars are base64 payload (images/screenshots), "
+          f"excluded from the token estimate below")
+    print(f"  text-like chars: ~{fmt_bytes_as_tokens(report['total_est_tokens'])} estimated tokens (text/4)")
 
     print()
-    print(color(bold, "-- by category (estimated) --", c))
-    print(f"{'category':<20}{'chars':>12}{'est tokens':>12}{'%':>8}{'count':>8}")
+    print(color(bold, "-- by category: % is share of transcript chars (bytes), not tokens --", c))
+    print(f"{'category':<20}{'chars':>12}{'base64':>12}{'est tokens':>12}{'%chars':>8}{'count':>8}")
     for cat in report["categories"]:
-        note = "  (text not stored in transcript)" if cat["chars"] == 0 and cat["count"] > 0 else ""
-        print(f"{cat['category']:<20}{cat['chars']:>12,}{fmt_bytes_as_tokens(cat['est_tokens']):>12}"
-              f"{cat['pct']:>7.1f}%{cat['count']:>8,}{note}")
+        note = ""
+        if cat["chars"] == 0 and cat["count"] > 0:
+            note = "  (text not stored in transcript)"
+        elif cat["base64_chars"] > 0 and cat["base64_chars"] == cat["chars"]:
+            note = "  (100% base64 - not a token estimate)"
+        print(f"{cat['category']:<20}{cat['chars']:>12,}{cat['base64_chars']:>12,}"
+              f"{fmt_bytes_as_tokens(cat['est_tokens']):>12}{cat['pct_of_transcript_chars']:>7.1f}%"
+              f"{cat['count']:>8,}{note}")
 
     print()
-    print(color(bold, "-- by tool (tool_result content only), sorted by cost --", c))
-    print(f"{'tool':<28}{'calls':>7}{'chars':>12}{'est tok':>10}{'% tool out':>11}{'mean':>9}{'p95':>9}")
+    print(color(bold, "-- by tool (tool_result content only); %chars is share of tool_result bytes only --", c))
+    print(f"{'tool':<28}{'calls':>7}{'chars':>12}{'base64':>12}{'est tok':>10}{'%chars':>9}{'mean':>9}{'p95':>9}")
     for t in report["tools"]:
-        print(f"{t['name']:<28}{t['count']:>7,}{t['chars']:>12,}{fmt_bytes_as_tokens(t['est_tokens']):>10}"
-              f"{t['pct_of_tool_output']:>10.1f}%{t['mean']:>9.0f}{t['p95']:>9.0f}")
+        note = "  (mostly base64)" if t["base64_chars"] > t["chars"] * 0.5 > 0 else ""
+        print(f"{t['name']:<28}{t['count']:>7,}{t['chars']:>12,}{t['base64_chars']:>12,}"
+              f"{fmt_bytes_as_tokens(t['est_tokens']):>10}{t['pct_of_tool_result_chars']:>8.1f}%"
+              f"{t['mean']:>9.0f}{t['p95']:>9.0f}{note}")
 
     print()
-    print(color(bold, "-- top 10 most expensive single tool results --", c))
+    print(color(bold, "-- top 10 most expensive single tool results (by raw chars, not tokens) --", c))
     for i, r in enumerate(report["top10"], 1):
         loc = os.path.basename(r["file"])
-        print(f"{i:>2}. {color('33', r['tool'], c):<28} {r['chars']:>10,} chars "
-              f"(~{fmt_bytes_as_tokens(r['est_tokens'])} tok)  {r['preview']!r}  [{loc}]")
+        if r["base64_chars"] > r["chars"] * 0.5:
+            size_note = "(base64 image data - not converted to a token estimate)"
+        else:
+            size_note = f"(~{fmt_bytes_as_tokens(r['est_tokens'])} est tok)"
+        print(f"{i:>2}. {color('33', r['tool'], c):<28} {r['chars']:>10,} chars {size_note}  "
+              f"{r['preview']!r}  [{loc}]")
 
     if report["timeline"]:
         print()
-        print(color(bold, "-- context growth timeline (message index ->) --", c))
-        est_curve = [t[1] for t in report["timeline"]]
+        print(color(bold, "-- growth timeline (message index ->); NOT the same as live window size --", c))
+        chars_curve = [t[1] for t in report["timeline"]]
         cache_curve = [t[2] for t in report["timeline"] if t[2] is not None]
-        print(color("36", "cumulative estimated tokens: ", c) + sparkline(est_curve))
+        marks = [comp["msg_index"] for comp in report["compactions"]]
+        print(color("36", "cumulative transcript chars: ", c) + sparkline(chars_curve, marks=marks))
         if cache_curve:
-            print(color("35", "real cache_read_input_tokens: ", c) + sparkline(cache_curve))
+            print(color("35", "real cache_read_input_tokens: ", c) + sparkline(cache_curve, marks=marks))
+        if marks:
+            print(f"  {COMPACTION_MARK} = compaction boundary ({len(marks)} detected) - "
+                  f"transcript volume before a mark was NOT all in the window after it")
 
     if report["usage_message_count"]:
         print()
         print(color(bold, "-- real usage totals (ground truth, from transcript 'usage' blocks) --", c))
         for k, v in report["usage_totals"].items():
             print(f"  {k}: {v:,.0f}")
-        print(f"  (from {report['usage_message_count']:,} messages carrying a usage block)")
+        print(f"  (from {report['usage_message_count']:,} messages carrying a usage block; "
+              f"cache_read_input_tokens repeats a large number every turn, see README Limitations)")
 
 
 CATEGORY_COLORS = {
@@ -107,15 +141,20 @@ CATEGORY_COLORS = {
 
 
 def build_html(report, title):
+    # Box area = raw chars (bytes), uniformly across every item. Tokens are
+    # not used for sizing: a base64 screenshot and a text blob of the same
+    # byte size would otherwise get wildly different, incomparable areas.
     items = []
     for t in report["tools"]:
-        items.append({"name": f"{t['name']}", "cat": "tool_result", "value": t["est_tokens"],
-                      "chars": t["chars"], "count": t["count"]})
+        items.append({"name": t["name"], "cat": "tool_result", "value": t["chars"],
+                      "chars": t["chars"], "base64_chars": t["base64_chars"],
+                      "est_tokens": t["est_tokens"], "count": t["count"]})
     for cat in report["categories"]:
         if cat["category"] == "tool_result":
             continue
-        items.append({"name": cat["category"], "cat": cat["category"], "value": cat["est_tokens"],
-                      "chars": cat["chars"], "count": cat["count"]})
+        items.append({"name": cat["category"], "cat": cat["category"], "value": cat["chars"],
+                      "chars": cat["chars"], "base64_chars": cat["base64_chars"],
+                      "est_tokens": cat["est_tokens"], "count": cat["count"]})
     items.sort(key=lambda i: -i["value"])
     total = sum(i["value"] for i in items) or 1
 
@@ -158,7 +197,7 @@ HTML_TEMPLATE = """<!doctype html>
 </head>
 <body>
 <h1>ctxlens - __TITLE__</h1>
-<p class="sub">box area = estimated tokens (len/4). hover a box for detail.</p>
+<p class="sub">box area = attributed chars (bytes), not a token estimate. hover a box for both chars and estimated tokens.</p>
 <div id="tree"></div>
 <div class="legend" id="legend"></div>
 <div id="tip"></div>
@@ -216,12 +255,15 @@ function render() {
       el.appendChild(label);
     }
     const pct = (100 * b.value / DATA.total).toFixed(1);
+    const base64Note = b.base64_chars > 0
+      ? `<br><span style="opacity:.7">${b.base64_chars.toLocaleString()} chars are base64 - excluded from est tokens</span>`
+      : '';
     el.addEventListener('mousemove', (e) => {
       tip.style.display = 'block';
       tip.style.left = (e.clientX + 14) + 'px';
       tip.style.top = (e.clientY + 14) + 'px';
-      tip.innerHTML = `<b>${b.name}</b><br>${b.chars.toLocaleString()} chars &middot; `
-        + `~${Math.round(b.value).toLocaleString()} est tokens<br>${pct}% of total &middot; ${b.count.toLocaleString()} calls`;
+      tip.innerHTML = `<b>${b.name}</b><br>${b.chars.toLocaleString()} chars (${pct}% of total bytes) &middot; `
+        + `~${Math.round(b.est_tokens).toLocaleString()} est tokens (text-only)<br>${b.count.toLocaleString()} calls${base64Note}`;
     });
     el.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
     tree.appendChild(el);
@@ -287,7 +329,7 @@ def main(argv=None):
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print_report(report, use_color=sys.stdout.isatty(), title=title)
+        print_report(report, use_color=sys.stdout.isatty(), title=title, is_all=args.all)
 
     if args.html:
         with open(args.html, "w", encoding="utf-8") as f:
